@@ -139,31 +139,7 @@
                         <span class="live-badge"><i></i> LIVE</span>
                     </div>
                     <div class="agent-list">
-                        <div class="agent-row"><span class="agent-symbol">▤</span>
-                            <div><strong>Document Agent</strong><small>Document understanding</small></div><span
-                                class="ready">Ready</span>
                         </div>
-                        <div class="agent-row"><span class="agent-symbol">◈</span>
-                            <div><strong>Financial Agent</strong><small>Financial data extraction</small></div><span
-                                class="ready">Ready</span>
-                        </div>
-                        <div class="agent-row"><span class="agent-symbol">⌁</span>
-                            <div><strong>Risk Agent</strong><small>Risk identification</small></div><span
-                                class="ready">Ready</span>
-                        </div>
-                        <div class="agent-row"><span class="agent-symbol">⇄</span>
-                            <div><strong>Comparison Agent</strong><small>Comparative analysis</small></div><span
-                                class="ready">Ready</span>
-                        </div>
-                        <div class="agent-row"><span class="agent-symbol">⌕</span>
-                            <div><strong>Research Agent</strong><small>Market research</small></div><span
-                                class="ready">Ready</span>
-                        </div>
-                        <div class="agent-row"><span class="agent-symbol">▧</span>
-                            <div><strong>Report Agent</strong><small>Report generation</small></div><span
-                                class="ready">Ready</span>
-                        </div>
-                    </div>
                 </article>
             </section>
 
@@ -252,6 +228,77 @@
                 </div>
             </section>
 
+
+            <!-- Financial Analysis Dashboard -->
+            <section class="panel financial-panel" id="financialPanel">
+                <div class="panel-heading financial-heading">
+                    <div>
+                        <h3>Financial Analysis</h3>
+                        <p>Extracted financial metrics and performance indicators from your documents.</p>
+                    </div>
+                    <span class="panel-icon financial-panel-icon">▤</span>
+                </div>
+
+                <div class="financial-toolbar">
+                    <div class="financial-select-wrap">
+                        <label class="financial-label" for="financialDocSelect">
+                            SELECT DOCUMENT
+                        </label>
+                        <select id="financialDocSelect" class="financial-select">
+                            <option value="">Loading documents...</option>
+                        </select>
+                    </div>
+
+                    <button type="button" id="financialRefreshBtn"
+                            class="financial-refresh-btn">
+                        ↻ Refresh Analysis
+                    </button>
+                </div>
+
+                <div id="financialStatus" class="financial-status" role="status"
+                     aria-live="polite">
+                    Select a document to view its financial analysis.
+                </div>
+
+                <div id="financialResults" class="financial-results"
+                     style="display:none;">
+                    <div class="financial-company-row">
+                        <div>
+                            <span class="financial-eyebrow">COMPANY / ENTITY</span>
+                            <h4 id="financialCompanyName">Not available</h4>
+                        </div>
+                        <span id="financialExtractedAt" class="financial-extracted-at"></span>
+                    </div>
+
+                    <div class="financial-section-heading">
+                        <h4>Financial Metrics</h4>
+                        <span>Values reported by the extraction agent</span>
+                    </div>
+
+                    <div id="financialMetricGrid" class="financial-metric-grid"></div>
+
+                    <div class="financial-section-heading financial-ratio-heading">
+                        <h4>Key Financial Ratios</h4>
+                        <span>Calculated or extracted indicators</span>
+                    </div>
+
+                    <div id="financialRatioGrid" class="financial-ratio-grid"></div>
+
+                    <div class="financial-section-heading financial-trend-heading">
+                        <h4>Revenue Trend</h4>
+                        <span>Based on extracted revenue data</span>
+                    </div>
+
+                    <div id="financialTrend" class="financial-trend"></div>
+
+                    <div id="financialErrorsWrap" class="financial-errors-wrap"
+                         style="display:none;">
+                        <h4>Extraction Notes</h4>
+                        <ul id="financialErrors"></ul>
+                    </div>
+                </div>
+            </section>
+
             <footer class="footer">
                 <span>© <span id="currentYear">2026</span> FinSight AI. Financial intelligence, reimagined.</span>
                 <span>Powered by Multi-Agent Intelligence</span>
@@ -263,3 +310,4 @@
 </body>
 
 </html>
+

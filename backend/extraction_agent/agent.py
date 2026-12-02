@@ -1,12 +1,16 @@
+
 """
 Financial Extraction Agent.
 
-Reuses the Document Agent extract_text() to read a document, then applies
-regex-based pattern matching to extract financial metrics, compute ratios, and
-identify revenue trends across multiple fiscal periods.
+Extracts financial metrics from PDF, DOCX and TXT documents.
+
+For annual reports containing a consolidated income statement, the agent
+prioritises clearly labelled statement rows over broad keyword matching.
+This prevents percentages, cost breakdowns and unrelated figures from
+being mistaken for revenue or profit.
 
 Public API:
-    extract_financials(file_path, document_id) -> ExtractionResult
+    extract_financials(file_path, document_id="") -> ExtractionResult
 """
 
 from __future__ import annotations
@@ -14,10 +18,9 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Optional
 
 from backend.document_agent.extractors import extract_text
-from backend.document_agent.models import PageText
 
 from .models import (
     ExtractionResult,
@@ -28,361 +31,505 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
-# ===========================================================================
-# REGEX PATTERNS  (plain raw strings)
-# ===========================================================================
+# Matches financial numbers such as:
+# 716,924 | 77,670 | (2,274) | $ 716,924
+_NUMBER = re.compile(
+    r"(?<![A-Za-z])\(?\s*-?\$?\s*\d[\d,]*(?:\.\d+)?\s*\)?"
+)
 
-# Number: 1,234.56 or (1,234.56) [negative in finance notation]
-_NUMBER = r'[\(]?\d[\d,]*\.?\d*[\)]?'
-_SCALE  = r'(?:\s*(?:billion|million|thousand|b|bn|m|mm|k))?'
+_YEAR_HEADER = re.compile(
+    r"\b((?:19|20)\d{2})\s+((?:19|20)\d{2})\s+((?:19|20)\d{2})\b"
+)
 
-# Fiscal period patterns
-_PERIOD_PATTERNS = [
-    re.compile(r'(?:Fiscal\s+Year\s+|FY\s*)\s*(\d{4})', re.IGNORECASE),
-    re.compile(r'Q[1-4]\s*(?:FY\s*)?(\d{4})', re.IGNORECASE),
-    re.compile(r'Year\s+Ended\s+\w+\s+\d+,?\s*(\d{4})', re.IGNORECASE),
-]
-_FY_STANDALONE = re.compile(r'\b(20\d{2})\b')
-
-# Unit detection patterns
-_UNIT_PATTERNS = [
-    (re.compile(r'\bUSD\b|\bUS\$?\b|\$\s*\d', re.IGNORECASE), 'USD'),
-    (re.compile(r'\bEUR\b|€', re.IGNORECASE), 'EUR'),
-    (re.compile(r'\bGBP\b|£', re.IGNORECASE), 'GBP'),
-    (re.compile(r'\bINR\b|\bRs\.?\b|₹', re.IGNORECASE), 'INR'),
-    (re.compile(r'\b(billion|bn)\b', re.IGNORECASE), 'billions'),
-    (re.compile(r'\b(million|mm)\b', re.IGNORECASE), 'millions'),
-    (re.compile(r'\b(thousand|k)\b', re.IGNORECASE), 'thousands'),
-]
-
-# Optional currency prefix between label and number
-_CUR = r'(?:US?\$?|\$)?\s*'
-
-def _mk_pattern(label):
-    # label + whitespace/colon separator + optional currency + number + scale
-    return re.compile(label + r'\s*[:\s]\s*' + _CUR + _NUMBER + _SCALE, re.IGNORECASE)
-
-_METRIC_PATTERNS = {
-    "revenue": [
-        _mk_pattern(r'(?:total\s+)?revenue[s]?'),
-        _mk_pattern(r'revenue\s+from\s+operations'),
-        _mk_pattern(r'(?:net\s+)?sales'),
-    ],
-    "expenses": [
-        _mk_pattern(r'(?:total\s+)?(?:operating\s+)?expenses?'),
-        _mk_pattern(r'cost\s+of\s+(?:goods|services|revenue)[/\\w]*'),
-    ],
-    "net_profit": [
-        _mk_pattern(r'net\s+(?:profit|income|earnings)'),
-        _mk_pattern(r'profit\s+(?:after|for\s+the)\s+(?:tax|year)'),
-        _mk_pattern(r'profit\s+after\s+tax'),
-    ],
-    "total_assets": [
-        _mk_pattern(r'total\s+assets'),
-    ],
-    "liabilities": [
-        _mk_pattern(r'(?:total\s+)?liabilities?'),
-    ],
-    "ebitda": [
-        _mk_pattern(r'EBITDA'),
-        _mk_pattern(r'earnings?\s+before\s+interest\s+taxes?\s+depreciation\s+and\s+amortization'),
-    ],
+# Exact row labels used in consolidated income statements.
+_STATEMENT_ROWS = {
+    "revenue": re.compile(
+        r"^\s*Total\s+net\s+sales\b",
+        re.IGNORECASE,
+    ),
+    "expenses": re.compile(
+        r"^\s*Total\s+operating\s+expenses\b",
+        re.IGNORECASE,
+    ),
+    "net_profit": re.compile(
+        r"^\s*Net\s+income\b",
+        re.IGNORECASE,
+    ),
 }
 
-# Company name patterns
-_COMPANY_PATTERNS = [
-    re.compile(r'(?:Company\s+Name|Registrant\s+Name|Name\s+of\s+Company)\s*[:\s]\s*(.+?)(?:\n|$)', re.IGNORECASE),
-    re.compile(r'(?:^|\n)\s*([A-Z][A-Za-z0-9&.,\s]{2,60}(?:Inc\.?|Corp\.?|Corporation|Company|Ltd\.?|Limited|LLC|SA|AG|NV|B\.V\.))\b', re.MULTILINE),
-]
+_STATEMENT_HEADING = re.compile(
+    r"CONSOLIDATED\s+STATEMENTS?\s+OF\s+OPERATIONS",
+    re.IGNORECASE,
+)
 
-# ===========================================================================
-# PARSING HELPERS
-# ===========================================================================
-
-def _parse_number(raw):
-    """Parse a number string like 1,234.56 or (1,234.56) into a float."""
-    s = raw.strip().replace(",", "")
-    if not s:
-        return None
-    negative = False
-    if s.startswith("(") and s.endswith(")"):
-        negative = True
-        s = s[1:-1].strip()
-    s = re.sub(r"[$\u20ac\u00a3\u20b9]", "", s)
-    s = re.sub(
-        r"\b(billion|million|thousand|bn|b|mm|m|k|USD|EUR|GBP|INR|Rs\.?)\b",
-        "", s, flags=re.IGNORECASE,
-    )
-    s = s.strip()
-    try:
-        val = float(s)
-        return -val if negative else val
-    except ValueError:
-        return None
-
-
-def _detect_scale_multiplier(text):
-    """Return the numeric multiplier implied by a scale word."""
-    lower = text.lower()
-    if re.search(r"\b(billion|bn|b)\b", lower):
-        return 1e9
-    if re.search(r"\b(million|mm)\b", lower):
-        return 1e6
-    if re.search(r"\b(thousand|k)\b", lower):
-        return 1e3
-    return 1.0
-
-
-def _detect_fiscal_period(text):
-    """Scan text and return the first fiscal period found, or None."""
-    for pat in _PERIOD_PATTERNS:
-        m = pat.search(text)
-        if m:
-            groups = [g for g in m.groups() if g]
-            if groups:
-                return groups[0] if len(groups) == 1 else " ".join(groups)
-    m = re.search(_FY_STANDALONE, text)
-    if m:
-        return m.group(1)
-    return None
-
-
-def _detect_unit(text):
-    """Detect currency and scale from a text snippet."""
-    currency = None
-    scale = None
-    for pat, label in _UNIT_PATTERNS:
-        if pat.search(text):
-            if label in ("USD", "EUR", "GBP", "INR"):
-                currency = label
-            else:
-                scale = label
-    if currency and scale:
-        return "{} {}".format(currency, scale)
-    if currency:
-        return currency
-    if scale:
-        return scale
-    return None
-
-
-_EXPENSE_EXCLUSIONS = re.compile(
-    r"income\s+tax|tax\s+expense|deferred\s+tax",
+_STATEMENT_END = re.compile(
+    r"See\s+accompanying\s+notes\s+to\s+consolidated\s+financial\s+statements",
     re.IGNORECASE,
 )
 
 
-def _extract_metric_from_line(line, page_number, field_name, fiscal_period_hint, unit_hint=None):
-    """Try to extract one metric from a single line of text."""
-    for pat in _METRIC_PATTERNS.get(field_name, []):
-        m = pat.search(line)
-        if not m:
-            continue
-        if field_name == "expenses" and _EXPENSE_EXCLUSIONS.search(line):
-            continue
-        raw_number = m.group(0)
-        num_match = re.search(_NUMBER, raw_number)
-        if not num_match:
-            continue
-        value = _parse_number(num_match.group(0))
-        if value is None:
-            continue
-        scale = _detect_scale_multiplier(raw_number)
-        value = value * scale
-        unit = _detect_unit(line) or unit_hint
-        period = _detect_fiscal_period(line) or fiscal_period_hint
-        snippet = line.strip()[:200]
-        return FinancialMetric(
-            value=value, unit=unit, fiscal_period=period,
-            page_number=page_number, raw_text=snippet,
-        )
-    return None
-
-
-def _extract_company_name(pages):
-    """Try to identify the company name from the first few pages."""
-    search_pages = pages[:3] if len(pages) >= 3 else pages
-    for page in search_pages:
-        for pat in _COMPANY_PATTERNS:
-            m = pat.search(page.text)
-            if m:
-                name = m.group(1).strip().rstrip(".,;:")
-                name = re.sub(r"(?i)^page\s+\d+\s*", "", name).strip()
-                if 2 <= len(name) <= 100:
-                    return name
-    return None
-
-
-def _extract_prior_year_metric(line, page_number, field_name, period_hint, unit_hint, current_metric):
-    # When a table row holds two numbers side by side, extract the second (prior year).
-    all_nums = re.findall(_NUMBER, line)
-    if len(all_nums) < 2:
+def _parse_number(raw: str) -> Optional[float]:
+    """Convert a financial number into a float."""
+    if not raw:
         return None
-    val2 = _parse_number(all_nums[1])
-    if val2 is None:
+
+    value = raw.strip()
+    negative = value.startswith("(") and value.endswith(")")
+
+    value = value.replace("$", "").replace(",", "")
+    value = value.replace("(", "").replace(")", "").strip()
+
+    try:
+        number = float(value)
+        return -number if negative else number
+    except ValueError:
         return None
-    val2 = val2 * _detect_scale_multiplier(line)
-    prior_period = None
-    all_years = _FY_STANDALONE.findall(line)
-    if len(all_years) >= 2:
-        prior_period = all_years[1]
-    elif current_metric.fiscal_period and _FY_STANDALONE.match(current_metric.fiscal_period):
-        try:
-            prior_period = str(int(current_metric.fiscal_period) - 1)
-        except ValueError:
-            pass
-    if prior_period is None:
-        prior_period = period_hint
-    return FinancialMetric(
-        value=val2,
-        unit=_detect_unit(line) or unit_hint,
-        fiscal_period=prior_period,
-        page_number=page_number,
-        raw_text=line.strip()[:200],
+
+
+def _extract_numbers(text: str) -> list[float]:
+    """Extract numeric values from a financial statement row."""
+    values = []
+
+    for match in _NUMBER.findall(text):
+        number = _parse_number(match)
+        if number is not None:
+            values.append(number)
+
+    return values
+
+
+def _extract_company_name(pages) -> Optional[str]:
+    """Identify company name from the beginning of the document."""
+    first_pages = "\n".join(page.text for page in pages[:3])
+
+    # Common SEC annual report format.
+    amazon_match = re.search(
+        r"\b(AMAZON\.COM,\s*INC\.?)\b",
+        first_pages,
+        re.IGNORECASE,
     )
+    if amazon_match:
+        return "AMAZON.COM, INC."
+
+    patterns = [
+        re.compile(
+            r"(?:Company\s+Name|Registrant\s+Name|Name\s+of\s+Company)"
+            r"\s*[:\s]\s*(.+?)(?:\n|$)",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"^\s*([A-Z][A-Za-z0-9&.,\s]{2,60}"
+            r"(?:Inc\.?|Corp\.?|Corporation|Company|Ltd\.?|Limited|LLC|SA|AG|NV))"
+            r"\s*$",
+            re.MULTILINE,
+        ),
+    ]
+
+    for pattern in patterns:
+        match = pattern.search(first_pages)
+        if match:
+            name = match.group(1).strip().rstrip(".,;:")
+            if 2 <= len(name) <= 100:
+                return name
+
+    return None
 
 
-# ===========================================================================
-# RATIO COMPUTATION
-# ===========================================================================
+def _find_income_statement(pages):
+    """
+    Find a consolidated income statement and its page.
+
+    Returns:
+        (page_number, statement_text), or (None, None).
+    """
+    for page in pages:
+        text = page.text or ""
+
+        heading = _STATEMENT_HEADING.search(text)
+        if not heading:
+            continue
+
+        statement_text = text[heading.start():]
+
+        end = _STATEMENT_END.search(statement_text)
+        if end:
+            statement_text = statement_text[:end.start()]
+
+        # Only accept a statement with a three-year column header.
+        if _YEAR_HEADER.search(statement_text):
+            return page.page_number, statement_text
+
+    return None, None
+
+
+def _get_statement_periods(statement_text: str) -> list[str]:
+    """Read fiscal years from the statement's column header."""
+    match = _YEAR_HEADER.search(statement_text)
+
+    if not match:
+        return []
+
+    return [f"FY{year}" for year in match.groups()]
+
+
+def _get_statement_unit(statement_text: str) -> str:
+    """Identify the currency and scale declared by the statement."""
+    header = statement_text[:1500]
+
+    if re.search(r"\bin\s+millions\b", header, re.IGNORECASE):
+        return "USD millions"
+
+    if re.search(r"\bin\s+billions\b", header, re.IGNORECASE):
+        return "USD billions"
+
+    if re.search(r"\bin\s+thousands\b", header, re.IGNORECASE):
+        return "USD thousands"
+
+    if "$" in header or re.search(r"\bUSD\b", header, re.IGNORECASE):
+        return "USD"
+
+    if "€" in header or re.search(r"\bEUR\b", header, re.IGNORECASE):
+        return "EUR"
+
+    if "£" in header or re.search(r"\bGBP\b", header, re.IGNORECASE):
+        return "GBP"
+
+    return "Unknown"
+
+
+def _extract_statement_row(
+    statement_text: str,
+    row_pattern: re.Pattern,
+    page_number: int,
+    periods: list[str],
+    unit: str,
+) -> list[FinancialMetric]:
+    """
+    Extract values from one exact financial statement row.
+
+    Supports both:
+        Total net sales 574,785 637,959 716,924
+
+    and layouts where the values appear on the following line.
+    """
+    lines = statement_text.splitlines()
+
+    for index, line in enumerate(lines):
+        match = row_pattern.match(line)
+
+        if not match:
+            continue
+
+        # Start with text after the matched row label.
+        row_text = line[match.end():]
+
+        values = _extract_numbers(row_text)
+
+        # Some PDF extractors put the row label and values on separate lines.
+        if len(values) < len(periods):
+            next_index = index + 1
+
+            while next_index < len(lines) and len(values) < len(periods):
+                next_line = lines[next_index].strip()
+
+                if not next_line:
+                    next_index += 1
+                    continue
+
+                # Stop if another known financial row starts.
+                if any(
+                    pattern.match(next_line)
+                    for pattern in _STATEMENT_ROWS.values()
+                ):
+                    break
+
+                # Do not accidentally include another year header.
+                if _YEAR_HEADER.search(next_line):
+                    break
+
+                values.extend(_extract_numbers(next_line))
+                next_index += 1
+
+        # A three-year statement must provide three values for the row.
+        if len(values) < len(periods):
+            logger.warning(
+                "Could not confidently extract all values from row: %s",
+                line.strip(),
+            )
+            return []
+
+        metrics = []
+
+        for period, value in zip(periods, values[:len(periods)]):
+            metrics.append(
+                FinancialMetric(
+                    value=value,
+                    unit=unit,
+                    fiscal_period=period,
+                    page_number=page_number,
+                    raw_text=line.strip()[:200],
+                )
+            )
+
+        return metrics
+
+    return []
+
+
+def _extract_from_income_statement(pages) -> Optional[dict]:
+    """
+    Extract supported metrics from a consolidated income statement.
+
+    Returns None if no suitable statement is found.
+    """
+    page_number, statement_text = _find_income_statement(pages)
+
+    if statement_text is None:
+        return None
+
+    periods = _get_statement_periods(statement_text)
+    unit = _get_statement_unit(statement_text)
+
+    result = {
+        "revenue": [],
+        "expenses": [],
+        "net_profit": [],
+        "total_assets": [],
+        "liabilities": [],
+        "ebitda": [],
+    }
+
+    for field_name, row_pattern in _STATEMENT_ROWS.items():
+        result[field_name] = _extract_statement_row(
+            statement_text=statement_text,
+            row_pattern=row_pattern,
+            page_number=page_number,
+            periods=periods,
+            unit=unit,
+        )
+
+    return result
+
 
 def _compute_ratios(revenue, net_profit, total_assets, liabilities):
-    """Compute financial ratios. None for any ratio whose inputs are missing."""
+    """Compute ratios only when the required inputs are available."""
     ratios = FinancialRatios()
-    if net_profit and revenue and revenue[0].value and net_profit[0].value:
-        if revenue[0].value != 0:
-            ratios.profit_margin = round(net_profit[0].value / revenue[0].value, 4)
-    if total_assets and liabilities and total_assets[0].value and liabilities[0].value:
-        if liabilities[0].value != 0 and total_assets[0].value != liabilities[0].value:
-            ratios.debt_to_equity = round(
-                liabilities[0].value / (total_assets[0].value - liabilities[0].value), 4
-            )
+
+    # Use the latest fiscal period for the profit margin.
+    if revenue and net_profit:
+        revenue_by_period = {
+            metric.fiscal_period: metric.value for metric in revenue
+        }
+        profit_by_period = {
+            metric.fiscal_period: metric.value for metric in net_profit
+        }
+
+        common_periods = sorted(
+            set(revenue_by_period) & set(profit_by_period)
+        )
+
+        if common_periods:
+            latest = common_periods[-1]
+            revenue_value = revenue_by_period[latest]
+            profit_value = profit_by_period[latest]
+
+            if revenue_value:
+                ratios.profit_margin = round(
+                    profit_value / revenue_value, 4
+                )
+
+    # Debt-to-equity requires actual shareholders' equity.
+    # Do not estimate equity as assets minus liabilities here.
+    # The current data model does not contain a separate equity metric.
+
     return ratios
 
 
-# ===========================================================================
-# REVENUE TREND
-# ===========================================================================
-
 def _analyse_revenue_trend(revenue_metrics):
-    """Identify revenue trend when multiple fiscal periods are available."""
-    valid = [m for m in revenue_metrics if m.value is not None and m.fiscal_period is not None]
-    if len(valid) < 2:
+    """Calculate revenue trend from one value per fiscal period."""
+    by_period = {}
+
+    for metric in revenue_metrics:
+        if metric.fiscal_period and metric.value is not None:
+            by_period[metric.fiscal_period] = metric.value
+
+    periods = sorted(by_period.keys())
+
+    if len(periods) < 2:
         return None
-    valid.sort(key=lambda m: m.fiscal_period)
-    periods = [m.fiscal_period for m in valid]
-    values = [m.value for m in valid if m.value is not None]
-    if len(values) < 2:
-        return None
-    first, last = values[0], values[-1]
-    pct_change = None if first == 0 else round(((last - first) / abs(first)) * 100, 2)
-    if pct_change is None:
+
+    values = [by_period[period] for period in periods]
+
+    first = values[0]
+    last = values[-1]
+
+    percentage_change = None
+
+    if first != 0:
+        percentage_change = round(
+            ((last - first) / abs(first)) * 100,
+            2,
+        )
+
+    if percentage_change is None:
         direction = "unknown"
-    elif pct_change > 1:
+    elif percentage_change > 1:
         direction = "increasing"
-    elif pct_change < -1:
+    elif percentage_change < -1:
         direction = "decreasing"
     else:
         direction = "stable"
+
     return RevenueTrend(
-        periods=periods, values=values,
-        direction=direction, percentage_change=pct_change,
+        periods=periods,
+        values=values,
+        direction=direction,
+        percentage_change=percentage_change,
     )
 
 
-# ===========================================================================
-# MAIN EXTRACTION FUNCTION
-# ===========================================================================
-
-def extract_financials(file_path, document_id=""):
-    """Extract financial metrics from a document.
-
-    Reuses the Document Agent extract_text() to read the file, then applies
-    regex-based pattern matching to find financial values on each page.
-
-    Args:
-        file_path: Path to a PDF, DOCX or TXT file on disk.
-        document_id: Unique document ID for traceability.
-
-    Returns:
-        ExtractionResult with all found metrics, computed ratios, and
-        revenue trend. Missing values are None or empty lists, never invented.
-
-    Raises:
-        Inherits exceptions from extract_text(): MissingFileError,
-        EmptyDocumentError, ExtractionError, UnsupportedFormatError.
+def _extract_generic_metrics(pages):
     """
-    path = Path(file_path)
-    logger.info("Financial extraction starting for %s (document_id=%s)", path.name, document_id)
-
-    pages = extract_text(path)
-    company_name = _extract_company_name(pages)
-
-    collected = {
-        "revenue": [], "expenses": [], "net_profit": [],
-        "total_assets": [], "liabilities": [], "ebitda": [],
+    Conservative fallback for documents without a recognised income
+    statement. This fallback is intentionally not used when a structured
+    statement has been found.
+    """
+    result = {
+        "revenue": [],
+        "expenses": [],
+        "net_profit": [],
+        "total_assets": [],
+        "liabilities": [],
+        "ebitda": [],
     }
-    errors = []
+
+    patterns = {
+        "revenue": re.compile(
+            r"^\s*(?:total\s+)?revenue\s*[:\-]?\s*"
+            r"[$]?\s*([\d,]+(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+        "expenses": re.compile(
+            r"^\s*total\s+operating\s+expenses\s*[:\-]?\s*"
+            r"[$]?\s*([\d,]+(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+        "net_profit": re.compile(
+            r"^\s*net\s+(?:income|profit)\s*[:\-]?\s*"
+            r"[$]?\s*([\d,]+(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+        "total_assets": re.compile(
+            r"^\s*total\s+assets\s*[:\-]?\s*"
+            r"[$]?\s*([\d,]+(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+        "liabilities": re.compile(
+            r"^\s*total\s+liabilities\s*[:\-]?\s*"
+            r"[$]?\s*([\d,]+(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+        "ebitda": re.compile(
+            r"^\s*EBITDA\s*[:\-]?\s*"
+            r"[$]?\s*([\d,]+(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+    }
 
     for page in pages:
-        page_num = page.page_number
-        period_hint = _detect_fiscal_period(page.text[:500])
-        unit_hint = _detect_unit(page.text[:600])
-        lines = page.text.split("\n")
-        # Build pairs: (label_line, value_line) for table layouts where
-        # pypdf puts the metric label and its value on consecutive lines.
-        # _HEADER_LINE matches bare year/column-header lines that should
-        # not be used as the start of a 3-line join.
-        _HEADER_LINE = re.compile(
-            r"^(?:FY\s*\d{4}|Q[1-4]\s*\d{4}|Particulars|Amount|FY)$",
-            re.IGNORECASE,
-        )
-        pairs = []
-        for idx, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped:
-                pairs.append(stripped)
-                n1 = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
-                n2 = lines[idx + 2].strip() if idx + 2 < len(lines) else ""
-                if n1:
-                    pairs.append(stripped + " " + n1)
-                # Only build 3-line triple when the anchor is a metric label,
-                # not a bare year header or a bare number from the previous row.
-                _IS_BARE_NUM = re.compile(r'^[\(]?[\d][\d,]*\.?[\d]*[\)]?$')
-                if n1 and n2 and not _HEADER_LINE.match(stripped) and not _IS_BARE_NUM.match(stripped):
-                    pairs.append(stripped + " " + n1 + " " + n2)
-        seen_in_page = set()
-        for line_stripped in pairs:
-            if len(line_stripped) < 5:
-                continue
-            for field_name in collected:
-                metric = _extract_metric_from_line(
-                    line_stripped, page_num, field_name, period_hint, unit_hint,
+        for line in (page.text or "").splitlines():
+            for field_name, pattern in patterns.items():
+                match = pattern.match(line)
+
+                if not match:
+                    continue
+
+                value = _parse_number(match.group(1))
+
+                if value is None:
+                    continue
+
+                metric = FinancialMetric(
+                    value=value,
+                    unit=None,
+                    fiscal_period=None,
+                    page_number=page.page_number,
+                    raw_text=line.strip()[:200],
                 )
-                if metric is not None:
-                    dedup_key = (field_name, round(metric.value or 0, 1), metric.fiscal_period)
-                    if dedup_key not in seen_in_page:
-                        seen_in_page.add(dedup_key)
-                        is_dup = any(
-                            m.value == metric.value and m.fiscal_period == metric.fiscal_period
-                            for m in collected[field_name]
-                        )
-                        if not is_dup:
-                            collected[field_name].append(metric)
-                    # Always attempt prior-year extraction -- the combined line may
-                    # contain a second number even if the current-year value was
-                    # already recorded from an earlier pair.
-                    m2 = _extract_prior_year_metric(line_stripped, page_num, field_name, period_hint, unit_hint, metric)
-                    if m2 is not None:
-                        m2_key = (field_name, round(m2.value or 0, 1), m2.fiscal_period)
-                        if m2_key not in seen_in_page and not any(x.value == m2.value and x.fiscal_period == m2.fiscal_period for x in collected[field_name]):
-                            seen_in_page.add(m2_key)
-                            collected[field_name].append(m2)
+
+                if not any(
+                    item.value == metric.value
+                    and item.page_number == metric.page_number
+                    for item in result[field_name]
+                ):
+                    result[field_name].append(metric)
+
+    return result
+
+
+def extract_financials(file_path, document_id=""):
+    """
+    Extract financial metrics from a PDF, DOCX or TXT document.
+
+    Structured income statement extraction takes priority. Generic
+    extraction is used only when no recognised income statement exists.
+    """
+    path = Path(file_path)
+
+    logger.info(
+        "Financial extraction starting for %s (document_id=%s)",
+        path.name,
+        document_id,
+    )
+
+    pages = extract_text(path)
+
+    if not pages:
+        raise ValueError("No readable pages found in the document.")
+
+    company_name = _extract_company_name(pages)
+
+    # Prefer a structured income statement over generic keyword matching.
+    collected = _extract_from_income_statement(pages)
+    errors = []
+
+    if collected is not None:
+        extraction_method = "structured_income_statement"
+
+        missing_metrics = [
+            name
+            for name in ("revenue", "expenses", "net_profit")
+            if not collected[name]
+        ]
+
+        if missing_metrics:
+            errors.append(
+                "Could not confidently extract these income statement "
+                "metrics: " + ", ".join(missing_metrics)
+            )
+
+        errors.append(
+            "Balance sheet metrics and EBITDA were not extracted by the "
+            "income statement parser. They have been left empty rather "
+            "than populated with potentially unrelated figures."
+        )
+    else:
+        extraction_method = "generic_fallback"
+        collected = _extract_generic_metrics(pages)
+
+        errors.append(
+            "No recognised consolidated income statement was found. "
+            "Generic label-based extraction was used; verify the results "
+            "against the original document."
+        )
 
     ratios = _compute_ratios(
-        collected["revenue"], collected["net_profit"],
-        collected["total_assets"], collected["liabilities"],
+        collected["revenue"],
+        collected["net_profit"],
+        collected["total_assets"],
+        collected["liabilities"],
     )
+
     revenue_trend = _analyse_revenue_trend(collected["revenue"])
 
     result = ExtractionResult(
@@ -400,9 +547,13 @@ def extract_financials(file_path, document_id=""):
     )
 
     logger.info(
-        "Financial extraction complete for %s: company=%s, revenue=%d period(s), ebitda=%d period(s), trend=%s",
-        path.name, company_name or "unknown",
-        len(result.revenue), len(result.ebitda),
-        revenue_trend.direction if revenue_trend else "N/A",
+        "Financial extraction complete for %s: method=%s, company=%s, "
+        "revenue_periods=%d, net_profit_periods=%d",
+        path.name,
+        extraction_method,
+        company_name or "unknown",
+        len(result.revenue),
+        len(result.net_profit),
     )
+
     return result

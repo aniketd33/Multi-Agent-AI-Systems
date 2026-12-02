@@ -2,7 +2,7 @@
 """
 Documents API Endpoints
 Handles document upload, listing, retrieval, deletion,
-document indexing, and Red Flag Agent analysis.
+document indexing, financial extraction, and Red Flag analysis.
 """
 
 import asyncio
@@ -34,19 +34,17 @@ from backend.database import (
 from backend.database.db import (
     update_document_status,
     get_red_flag_analysis,
+    get_financial_extraction,
+    save_financial_extraction,
 )
 
-from backend.document_agent.pipeline import process_document
-from backend.red_flag_agent.agent import run_red_flag_agent
+from backend.document_agent.workflow import run_document_workflow
 from backend.extraction_agent import extract_financials
 
 
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-
-# Create API router
 router = APIRouter(
     prefix="/api/documents",
     tags=["documents"],
@@ -54,7 +52,7 @@ router = APIRouter(
 
 
 # ============================================================
-# DOCUMENT PROCESSING + RED FLAG AGENT
+# LANGGRAPH DOCUMENT PROCESSING WORKFLOW
 # ============================================================
 
 async def _run_pipeline(
@@ -62,111 +60,50 @@ async def _run_pipeline(
     document_id: str,
     filename: str,
 ):
-    """
-    Background processing workflow:
-
-    1. Update document status to processing.
-    2. Run document indexing.
-    3. Update document status to indexed.
-    4. Run Red Flag Agent.
-    5. Store Red Flag findings independently.
-
-    Document indexing and Red Flag analysis have separate
-    failure handling.
-    """
+    """Run Document Agent, Financial Extraction and Red Flag agents."""
 
     logger.info(
-        "[pipeline] Starting processing for %s (ID: %s)",
+        "[pipeline] Starting LangGraph workflow for %s (ID: %s)",
         filename,
         document_id,
     )
 
-    await update_document_status(document_id, "processing")
-
     try:
-        # Document processing is synchronous, so run it
-        # in a worker thread to avoid blocking FastAPI.
-        result = await asyncio.to_thread(
-            process_document,
+        result = await run_document_workflow(
             file_path=file_path,
             document_id=document_id,
-            metadata={},
+            filename=filename,
         )
 
-        if not result.success:
-            await update_document_status(document_id, "failed")
-
+        if not result.get("indexing_success"):
             logger.error(
-                "[pipeline] Document processing failed: %s",
-                result.error,
+                "[pipeline] Indexing failed for %s: %s",
+                filename,
+                result.get("errors", []),
             )
             return
 
-        # Mark document indexed before starting Red Flag analysis.
-        await update_document_status(document_id, "indexed")
+        extraction = result.get("extraction_result", {})
+        red_flags = result.get("red_flag_result", {})
 
         logger.info(
-            "[pipeline] Document indexed: %s. %s",
+            "[pipeline] LangGraph workflow completed for %s. "
+            "Extraction status=%s, Red Flag status=%s",
             filename,
-            result.message,
+            extraction.get("status", "completed"),
+            red_flags.get("status", "unknown"),
         )
-
-        # Run Financial Extraction Agent.
-        try:
-            extraction_result = await asyncio.to_thread(
-                extract_financials,
-                file_path,
-                document_id,
-            )
-            revenue_count = len(extraction_result.revenue)
-            profit_count  = len(extraction_result.net_profit)
-            ebitda_count  = len(extraction_result.ebitda)
-            logger.info(
-                "[pipeline] Extraction complete for %s (ID: %s): "
-                "company=%s revenue_periods=%d net_profit_periods=%d ebitda_periods=%d",
-                filename, document_id,
-                extraction_result.company_name or "unknown",
-                revenue_count, profit_count, ebitda_count,
-            )
-        except Exception:
-            # Extraction failure must not affect indexing or Red Flag analysis.
-            logger.exception(
-                "[pipeline] Financial extraction failed for %s",
-                filename,
-            )
-
-        # Run Red Flag Agent asynchronously.
-        try:
-            red_flag_result = await run_red_flag_agent(
-                file_path=file_path,
-                document_id=document_id,
-                filename=filename,
-            )
-
-            logger.info(
-                "[pipeline] Red Flag analysis completed for %s: %s findings",
-                filename,
-                red_flag_result["summary"]["total_findings"],
-            )
-
-        except Exception:
-            # A Red Flag failure must not mark an indexed document failed.
-            logger.exception(
-                "[pipeline] Red Flag analysis failed for %s",
-                filename,
-            )
 
     except Exception:
-        await update_document_status(document_id, "failed")
-
         logger.exception(
-            "[pipeline] Document pipeline failed for %s",
+            "[pipeline] LangGraph workflow failed for %s",
             filename,
         )
+        await update_document_status(document_id, "failed")
 
 
 # ============================================================
-# UPLOAD DOCUMENT ENDPOINT
+# UPLOAD DOCUMENT
 # ============================================================
 
 @router.post("/upload")
@@ -174,33 +111,16 @@ async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
 ):
-    """
-    Upload PDF, DOCX, or TXT documents.
-
-    Workflow:
-    1. Read uploaded file.
-    2. Validate and save the file.
-    3. Insert document metadata.
-    4. Schedule document indexing and Red Flag analysis.
-    5. Return upload response immediately.
-    """
+    """Upload and schedule document processing."""
 
     try:
-        logger.info(
-            "[upload] Upload request received: %s",
-            file.filename,
-        )
+        logger.info("[upload] Upload request received: %s", file.filename)
 
-        # Read uploaded file content.
         file_content = await file.read()
         file_size = len(file_content)
 
-        logger.info(
-            "[upload] File size: %s bytes",
-            file_size,
-        )
+        logger.info("[upload] File size: %s bytes", file_size)
 
-        # Validate and save uploaded file.
         result = await process_upload(
             file_content=file_content,
             filename=file.filename,
@@ -208,17 +128,11 @@ async def upload_document(
         )
 
         if not result.get("success"):
-            error_message = result.get(
-                "error",
-                "Upload processing failed",
-            )
-
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=error_message,
+                detail=result.get("error", "Upload processing failed"),
             )
 
-        # Extract upload information.
         document_id = result["document_id"]
         filename = result["filename"]
         file_type = result["file_type"]
@@ -226,7 +140,6 @@ async def upload_document(
         file_path = result["file_path"]
         upload_date = result["upload_date"]
 
-        # Store document metadata.
         db_success = await insert_document(
             document_id=document_id,
             filename=filename,
@@ -237,10 +150,7 @@ async def upload_document(
         )
 
         if not db_success:
-            logger.error(
-                "[upload] Database insertion failed. Cleaning up file."
-            )
-
+            logger.error("[upload] Database insertion failed. Cleaning up file.")
             delete_file(Path(file_path))
 
             raise HTTPException(
@@ -248,7 +158,6 @@ async def upload_document(
                 detail="Failed to store document metadata. File removed.",
             )
 
-        # Schedule indexing and Red Flag analysis.
         background_tasks.add_task(
             _run_pipeline,
             file_path,
@@ -266,7 +175,10 @@ async def upload_document(
             status_code=status.HTTP_201_CREATED,
             content={
                 "status": "success",
-                "message": "Document uploaded successfully. AI analysis started in background.",
+                "message": (
+                    "Document uploaded successfully. "
+                    "AI analysis started in background."
+                ),
                 "document": {
                     "document_id": document_id,
                     "filename": filename,
@@ -294,7 +206,7 @@ async def upload_document(
 
 
 # ============================================================
-# LIST DOCUMENTS ENDPOINT
+# LIST DOCUMENTS
 # ============================================================
 
 @router.get("/")
@@ -386,6 +298,153 @@ async def get_document(document_id: str):
         )
 
 
+# ============================================================
+# RUN FINANCIAL EXTRACTION MANUALLY
+# ============================================================
+
+@router.post("/{document_id}/financials/run")
+async def run_document_financials(document_id: str):
+    """
+    Run Financial Extraction Agent for an already indexed document.
+    Does not repeat indexing or execute the Red Flag Agent.
+    """
+
+    try:
+        document = await get_document_by_id(document_id)
+
+        if not document:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document not found",
+            )
+
+        if document.get("status") != "indexed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Document must be indexed before financial extraction. "
+                    f"Current status: {document.get('status')}"
+                ),
+            )
+
+        file_path = Path(document["file_path"])
+
+        if not file_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Original document file not found on disk",
+            )
+
+        logger.info(
+            "[financials] Manual extraction started for %s",
+            document_id,
+        )
+
+        result = await asyncio.to_thread(
+            extract_financials,
+            str(file_path),
+            document_id,
+        )
+
+        result_data = result.to_dict()
+
+        saved = await save_financial_extraction(
+            document_id=document_id,
+            result=result_data,
+            status="completed",
+        )
+
+        if not saved:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Extraction completed but result could not be saved.",
+            )
+
+        logger.info(
+            "[financials] Manual extraction completed for %s",
+            document_id,
+        )
+
+        return {
+            "document_id": document_id,
+            "filename": document["filename"],
+            "status": "completed",
+            "result": result_data,
+            "message": "Financial extraction completed and saved successfully.",
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.exception(
+            "[financials] Manual extraction failed for %s",
+            document_id,
+        )
+
+        failure_result = {
+            "status": "failed",
+            "error": str(exc),
+        }
+
+        await save_financial_extraction(
+            document_id=document_id,
+            result=failure_result,
+            status="failed",
+            error=str(exc),
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Financial extraction failed: {str(exc)}",
+        )
+
+
+# ============================================================
+# GET FINANCIAL EXTRACTION
+# ============================================================
+
+@router.get("/{document_id}/financials")
+async def get_document_financials(document_id: str):
+    """Retrieve persisted financial metrics for an uploaded document."""
+
+    try:
+        document = await get_document_by_id(document_id)
+
+        if not document:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document not found",
+            )
+
+        extraction = await get_financial_extraction(document_id)
+
+        if not extraction:
+            return {
+                "document_id": document_id,
+                "filename": document["filename"],
+                "status": "pending",
+                "result": None,
+                "message": "Financial extraction has not completed yet.",
+            }
+
+        return {
+            "document_id": document_id,
+            "filename": document["filename"],
+            **extraction,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("[financials] Failed to retrieve extraction")
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve financial extraction.",
+        )
+
 
 # ============================================================
 # GET RED FLAG ANALYSIS
@@ -393,9 +452,7 @@ async def get_document(document_id: str):
 
 @router.get("/{document_id}/red-flags")
 async def get_document_red_flags(document_id: str):
-    """
-    Retrieve Red Flag Agent findings and calculate severity summary.
-    """
+    """Retrieve Red Flag Agent findings and calculate severity summary."""
 
     try:
         document = await get_document_by_id(document_id)
@@ -429,7 +486,6 @@ async def get_document_red_flags(document_id: str):
         if not isinstance(findings, list):
             findings = []
 
-        # Calculate severity counts from saved findings.
         severity_counts = {
             "critical": 0,
             "high": 0,
@@ -465,9 +521,7 @@ async def get_document_red_flags(document_id: str):
         raise
 
     except Exception:
-        logger.exception(
-            "[red-flags] Failed to retrieve analysis"
-        )
+        logger.exception("[red-flags] Failed to retrieve analysis")
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -476,7 +530,7 @@ async def get_document_red_flags(document_id: str):
 
 
 # ============================================================
-# DELETE DOCUMENT ENDPOINT
+# DELETE DOCUMENT
 # ============================================================
 
 @router.delete("/{document_id}")
@@ -492,7 +546,6 @@ async def delete_document_endpoint(document_id: str):
                 detail=f"Document not found: {document_id}",
             )
 
-        # Delete metadata from database.
         db_success = await db_delete_document(document_id)
 
         if not db_success:
@@ -501,7 +554,6 @@ async def delete_document_endpoint(document_id: str):
                 detail="Failed to delete document from database",
             )
 
-        # Delete the physical file.
         file_path = Path(document["file_path"])
 
         if file_path.exists():

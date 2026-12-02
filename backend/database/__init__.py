@@ -15,7 +15,9 @@ from .db import (
     get_document_count,
     clear_all_documents,
     check_database_health,
-    get_database_path
+    get_database_path,
+    save_financial_extraction,
+    get_financial_extraction
 )
 
 __all__ = [
@@ -30,5 +32,7 @@ __all__ = [
     "get_document_count",
     "clear_all_documents",
     "check_database_health",
-    "get_database_path"
+    "get_database_path",
+    "save_financial_extraction",
+    "get_financial_extraction"
 ]

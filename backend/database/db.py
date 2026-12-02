@@ -65,6 +65,19 @@ CREATE TABLE IF NOT EXISTS red_flag_analyses (
 """
 
 
+# Stores the complete Financial Extraction Agent output.
+CREATE_FINANCIAL_EXTRACTIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS financial_extractions (
+    document_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'completed',
+    result_json TEXT NOT NULL,
+    error TEXT,
+    extracted_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(document_id)
+);
+"""
+
+
 # Create index for faster queries
 CREATE_INDEX_STATUS = """
 CREATE INDEX IF NOT EXISTS idx_status ON documents(status);
@@ -121,6 +134,8 @@ async def initialize_database() -> bool:
             logger.info("✅ Database indexes created/verified")
             await db.execute(CREATE_RED_FLAG_TABLE)
             logger.info("Red Flag analyses table created/verified")
+            await db.execute(CREATE_FINANCIAL_EXTRACTIONS_TABLE)
+            logger.info("Financial extractions table created/verified")
             # Commit changes
             await db.commit()
             
@@ -637,4 +652,71 @@ async def get_red_flag_analysis(document_id: str) -> Optional[Dict]:
 
     except Exception as exc:
         logger.exception("Failed to retrieve Red Flag analysis: %s", exc)
+        return None
+
+
+# ============================================================
+# FINANCIAL EXTRACTION PERSISTENCE
+# ============================================================
+
+async def save_financial_extraction(
+    document_id: str,
+    result: Dict,
+    status: str = "completed",
+    error: Optional[str] = None,
+) -> bool:
+    """Insert or update the Financial Extraction Agent result."""
+    try:
+        result_json = json.dumps(result, ensure_ascii=False)
+        extracted_at = datetime.now().isoformat()
+
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO financial_extractions (
+                    document_id, status, result_json, error, extracted_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(document_id) DO UPDATE SET
+                    status = excluded.status,
+                    result_json = excluded.result_json,
+                    error = excluded.error,
+                    extracted_at = excluded.extracted_at
+                """,
+                (document_id, status, result_json, error, extracted_at),
+            )
+            await db.commit()
+
+        logger.info("Financial extraction saved for document %s", document_id)
+        return True
+
+    except Exception as exc:
+        logger.exception("Failed to save financial extraction: %s", exc)
+        return False
+
+
+async def get_financial_extraction(document_id: str) -> Optional[Dict]:
+    """Retrieve the saved Financial Extraction Agent result."""
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT document_id, status, result_json, error, extracted_at
+                FROM financial_extractions
+                WHERE document_id = ?
+                """,
+                (document_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+        if not row:
+            return None
+
+        result = dict(row)
+        result["result"] = json.loads(result.pop("result_json"))
+        return result
+
+    except Exception as exc:
+        logger.exception("Failed to retrieve financial extraction: %s", exc)
         return None
