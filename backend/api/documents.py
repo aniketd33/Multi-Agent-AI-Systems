@@ -1,11 +1,11 @@
 
 """
 Documents API Endpoints
+
 Handles document upload, listing, retrieval, deletion,
-document indexing, and Red Flag Agent analysis.
+document indexing, and multi-agent orchestration.
 """
 
-import asyncio
 import logging
 from pathlib import Path
 from typing import Optional
@@ -20,6 +20,8 @@ from fastapi import (
     status,
 )
 from fastapi.responses import JSONResponse
+
+from backend.orchestrator.graph import build_orchestrator
 
 from backend.services.upload import process_upload, delete_file
 
@@ -36,10 +38,6 @@ from backend.database.db import (
     get_red_flag_analysis,
 )
 
-from backend.document_agent.pipeline import process_document
-from backend.red_flag_agent.agent import run_red_flag_agent
-from backend.extraction_agent import extract_financials
-
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -54,7 +52,7 @@ router = APIRouter(
 
 
 # ============================================================
-# DOCUMENT PROCESSING + RED FLAG AGENT
+# DOCUMENT PROCESSING THROUGH MULTI-AGENT ORCHESTRATOR
 # ============================================================
 
 async def _run_pipeline(
@@ -63,104 +61,190 @@ async def _run_pipeline(
     filename: str,
 ):
     """
-    Background processing workflow:
+    Execute the mandatory sequential multi-agent workflow.
 
-    1. Update document status to processing.
-    2. Run document indexing.
-    3. Update document status to indexed.
-    4. Run Red Flag Agent.
-    5. Store Red Flag findings independently.
+    Workflow:
+        1. Document Agent
+        2. Extraction Agent
+        3. Red Flag Agent
 
-    Document indexing and Red Flag analysis have separate
-    failure handling.
+    Responsibilities:
+        - Document Agent handles document processing and indexing.
+        - Extraction Agent extracts financial information.
+        - Red Flag Agent performs risk analysis.
+
+    Failure handling:
+        - Document Agent failure stops the workflow.
+        - Extraction Agent failure does not stop Red Flag Agent.
+        - Red Flag Agent failure does not mark an indexed
+          document as failed.
+
+    Existing agent database behavior is preserved.
     """
 
     logger.info(
-        "[pipeline] Starting processing for %s (ID: %s)",
+        "[pipeline] Starting orchestrated processing for %s (ID: %s)",
         filename,
         document_id,
     )
 
-    await update_document_status(document_id, "processing")
-
     try:
-        # Document processing is synchronous, so run it
-        # in a worker thread to avoid blocking FastAPI.
-        result = await asyncio.to_thread(
-            process_document,
-            file_path=file_path,
-            document_id=document_id,
-            metadata={},
+        # Set initial document status.
+        await update_document_status(
+            document_id,
+            "processing",
         )
 
-        if not result.success:
-            await update_document_status(document_id, "failed")
-
-            logger.error(
-                "[pipeline] Document processing failed: %s",
-                result.error,
+        # Callback invoked by Document Agent after successful indexing.
+        async def mark_document_indexed():
+            await update_document_status(
+                document_id,
+                "indexed",
             )
-            return
 
-        # Mark document indexed before starting Red Flag analysis.
-        await update_document_status(document_id, "indexed")
-
-        logger.info(
-            "[pipeline] Document indexed: %s. %s",
-            filename,
-            result.message,
-        )
-
-        # Run Financial Extraction Agent.
-        try:
-            extraction_result = await asyncio.to_thread(
-                extract_financials,
-                file_path,
+            logger.info(
+                "[pipeline] Document indexed successfully: %s",
                 document_id,
             )
-            revenue_count = len(extraction_result.revenue)
-            profit_count  = len(extraction_result.net_profit)
-            ebitda_count  = len(extraction_result.ebitda)
+
+        # Build the LangGraph orchestration workflow.
+        graph = build_orchestrator()
+
+        # Execute the complete workflow.
+        final_state = await graph.ainvoke({
+            "document_id": document_id,
+            "file_path": file_path,
+            "filename": filename,
+            "metadata": {},
+            "results": {},
+            "errors": [],
+            "status": "processing",
+            "on_document_indexed": mark_document_indexed,
+        })
+
+        # Retrieve final agent results and workflow errors.
+        results = final_state.get("results", {})
+        errors = final_state.get("errors", [])
+        workflow_status = final_state.get(
+            "status",
+            "unknown",
+        )
+
+        # ----------------------------------------------------
+        # DOCUMENT AGENT RESULT
+        # ----------------------------------------------------
+
+        document_result = results.get("document", {})
+
+        if workflow_status == "failed":
+            # Document Agent failed before successful indexing.
+            await update_document_status(
+                document_id,
+                "failed",
+            )
+
+            logger.error(
+                "[pipeline] Document processing failed for %s: %s",
+                filename,
+                document_result.get(
+                    "error",
+                    "Document processing failed",
+                ),
+            )
+
+            return
+
+        # ----------------------------------------------------
+        # EXTRACTION AGENT RESULT
+        # ----------------------------------------------------
+
+        extraction_result = results.get(
+            "extraction",
+            {},
+        )
+
+        if extraction_result.get("success") is False:
+            logger.error(
+                "[pipeline] Financial extraction failed for %s: %s",
+                filename,
+                extraction_result.get(
+                    "error",
+                    "Unknown extraction error",
+                ),
+            )
+        else:
             logger.info(
-                "[pipeline] Extraction complete for %s (ID: %s): "
-                "company=%s revenue_periods=%d net_profit_periods=%d ebitda_periods=%d",
-                filename, document_id,
-                extraction_result.company_name or "unknown",
-                revenue_count, profit_count, ebitda_count,
-            )
-        except Exception:
-            # Extraction failure must not affect indexing or Red Flag analysis.
-            logger.exception(
-                "[pipeline] Financial extraction failed for %s",
+                "[pipeline] Financial extraction completed for %s",
                 filename,
             )
 
-        # Run Red Flag Agent asynchronously.
-        try:
-            red_flag_result = await run_red_flag_agent(
-                file_path=file_path,
-                document_id=document_id,
-                filename=filename,
-            )
+        # ----------------------------------------------------
+        # RED FLAG AGENT RESULT
+        # ----------------------------------------------------
 
+        red_flag_result = results.get(
+            "red_flag",
+            {},
+        )
+
+        red_flag_summary = red_flag_result.get(
+            "summary",
+            {},
+        )
+
+        if red_flag_summary:
             logger.info(
-                "[pipeline] Red Flag analysis completed for %s: %s findings",
+                "[pipeline] Red Flag analysis completed for %s. "
+                "Total findings: %s",
                 filename,
-                red_flag_result["summary"]["total_findings"],
+                red_flag_summary.get(
+                    "total_findings",
+                    0,
+                ),
             )
 
-        except Exception:
-            # A Red Flag failure must not mark an indexed document failed.
-            logger.exception(
-                "[pipeline] Red Flag analysis failed for %s",
+        elif red_flag_result.get("error"):
+            logger.error(
+                "[pipeline] Red Flag analysis failed for %s: %s",
                 filename,
+                red_flag_result["error"],
+            )
+
+        # ----------------------------------------------------
+        # FINAL WORKFLOW STATUS
+        # ----------------------------------------------------
+
+        if workflow_status == "partial":
+            logger.warning(
+                "[pipeline] Workflow partially completed for %s. "
+                "Errors: %s",
+                filename,
+                errors,
+            )
+
+        elif workflow_status == "completed":
+            logger.info(
+                "[pipeline] All agents completed successfully for %s",
+                filename,
+            )
+
+        else:
+            logger.warning(
+                "[pipeline] Workflow finished with status '%s' "
+                "for document %s",
+                workflow_status,
+                document_id,
             )
 
     except Exception:
-        await update_document_status(document_id, "failed")
+        # Unexpected orchestration/API pipeline failure.
+        await update_document_status(
+            document_id,
+            "failed",
+        )
 
         logger.exception(
-            "[pipeline] Document pipeline failed for %s",
+            "[pipeline] Unexpected orchestration error for %s",
             filename,
         )
 
@@ -178,11 +262,11 @@ async def upload_document(
     Upload PDF, DOCX, or TXT documents.
 
     Workflow:
-    1. Read uploaded file.
-    2. Validate and save the file.
-    3. Insert document metadata.
-    4. Schedule document indexing and Red Flag analysis.
-    5. Return upload response immediately.
+        1. Read uploaded file.
+        2. Validate and save the file.
+        3. Insert document metadata.
+        4. Schedule multi-agent orchestration.
+        5. Return upload response immediately.
     """
 
     try:
@@ -245,10 +329,12 @@ async def upload_document(
 
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to store document metadata. File removed.",
+                detail=(
+                    "Failed to store document metadata. File removed."
+                ),
             )
 
-        # Schedule indexing and Red Flag analysis.
+        # Schedule the orchestrated workflow in background.
         background_tasks.add_task(
             _run_pipeline,
             file_path,
@@ -266,7 +352,10 @@ async def upload_document(
             status_code=status.HTTP_201_CREATED,
             content={
                 "status": "success",
-                "message": "Document uploaded successfully. AI analysis started in background.",
+                "message": (
+                    "Document uploaded successfully. "
+                    "Multi-agent analysis started in background."
+                ),
                 "document": {
                     "document_id": document_id,
                     "filename": filename,
@@ -282,7 +371,9 @@ async def upload_document(
         raise
 
     except Exception as exc:
-        logger.exception("[upload] Unexpected upload error")
+        logger.exception(
+            "[upload] Unexpected upload error"
+        )
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -341,7 +432,9 @@ async def list_documents(
         )
 
     except Exception as exc:
-        logger.exception("[documents] Failed to list documents")
+        logger.exception(
+            "[documents] Failed to list documents"
+        )
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -378,13 +471,14 @@ async def get_document(document_id: str):
         raise
 
     except Exception as exc:
-        logger.exception("[documents] Failed to retrieve document")
+        logger.exception(
+            "[documents] Failed to retrieve document"
+        )
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to fetch document: {str(exc)}",
         )
-
 
 
 # ============================================================
@@ -421,7 +515,9 @@ async def get_document_red_flags(document_id: str):
                     "low": 0,
                 },
                 "findings": [],
-                "message": "Red Flag analysis has not completed yet.",
+                "message": (
+                    "Red Flag analysis has not completed yet."
+                ),
             }
 
         findings = analysis.get("findings", [])
@@ -511,7 +607,9 @@ async def delete_document_endpoint(document_id: str):
             status_code=status.HTTP_200_OK,
             content={
                 "status": "success",
-                "message": f"Document deleted: {document['filename']}",
+                "message": (
+                    f"Document deleted: {document['filename']}"
+                ),
             },
         )
 
@@ -519,7 +617,9 @@ async def delete_document_endpoint(document_id: str):
         raise
 
     except Exception as exc:
-        logger.exception("[documents] Failed to delete document")
+        logger.exception(
+            "[documents] Failed to delete document"
+        )
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
